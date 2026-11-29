@@ -1,0 +1,13 @@
+---
+# Copy to vars.yml (git-ignored) and fill in.
+github_app_id: "123456"                                   # App ID from the app settings page
+github_app_private_key_path: "/home/me/.secrets/my-app.private-key.pem"
+repo_owner: "my-user-or-org"
+repo_name: "my-test-repo"
+
+# Optional
+# repo_branch: main
+# version_file: VERSION
+# workdir: /tmp/github-app-demo
+# commit_author_name: "my-app-name[bot]"
+# commit_author_email: "<bot-user-id>+my-app-name[bot]@users.noreply.github.com"

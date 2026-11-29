@@ -1,0 +1,180 @@
+---
+# Educational playbook: authenticate as a GitHub App (no personal access token),
+# clone a repo, bump the patch number in a VERSION file, and push to main.
+#
+# Run:  ansible-playbook playbook.yml -e @vars.yml
+#
+# Required control-node tools: ansible-core, git (>= 2.31), openssl.
+
+- name: Bump version in a GitHub repo using GitHub App authentication
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    # --- Required (set in vars.yml) -----------------------------------------
+    # github_app_id: "123456"
+    # github_app_private_key_path: "/home/me/.secrets/my-app.private-key.pem"
+    # repo_owner: "my-org-or-user"
+    # repo_name: "my-repo"
+
+    # --- Optional -----------------------------------------------------------
+    repo_branch: main
+    version_file: VERSION            # file in the repo containing X.Y.Z
+    workdir: /tmp/github-app-demo    # where the repo is cloned
+    commit_author_name: "my-github-app[bot]"
+    commit_author_email: "noreply@users.noreply.github.com"
+    github_api: https://api.github.com
+
+    # --- Derived ------------------------------------------------------------
+    _b64url_header: >-
+      {{ {'alg': 'RS256', 'typ': 'JWT'} | to_json(separators=(',', ':'))
+         | b64encode | replace('+', '-') | replace('/', '_') | replace('=', '') }}
+    _now: "{{ now(utc=true).timestamp() | int }}"
+
+  tasks:
+    # ------------------------------------------------------------------------
+    # Step 1: build a short-lived JWT, signed with the App's private key.
+    # GitHub accepts it for max 10 minutes. It only proves "I am this App".
+    # ------------------------------------------------------------------------
+    - name: Build unsigned JWT (header.payload)
+      ansible.builtin.set_fact:
+        jwt_unsigned: >-
+          {{ _b64url_header }}.{{
+            {'iat': (_now | int) - 60, 'exp': (_now | int) + 540, 'iss': github_app_id | string}
+            | to_json(separators=(',', ':'))
+            | b64encode | replace('+', '-') | replace('/', '_') | replace('=', '')
+          }}
+      no_log: true
+
+    - name: Sign JWT with RS256 using openssl
+      ansible.builtin.shell: |
+        set -o pipefail
+        printf '%s' "$JWT_UNSIGNED" | openssl dgst -sha256 -sign "$KEY_PATH" | openssl base64 -A
+      args:
+        executable: /bin/bash
+      environment:
+        JWT_UNSIGNED: "{{ jwt_unsigned }}"
+        KEY_PATH: "{{ github_app_private_key_path }}"
+      register: jwt_signature
+      changed_when: false
+      no_log: true
+
+    - name: Assemble final JWT
+      ansible.builtin.set_fact:
+        app_jwt: >-
+          {{ jwt_unsigned }}.{{
+            jwt_signature.stdout | replace('+', '-') | replace('/', '_') | replace('=', '')
+          }}
+      no_log: true
+
+    # ------------------------------------------------------------------------
+    # Step 2: find where the App is installed, then exchange the JWT for an
+    # installation access token (valid 1 hour, scoped to this one repo).
+    # ------------------------------------------------------------------------
+    - name: Look up the App installation for the repository
+      ansible.builtin.uri:
+        url: "{{ github_api }}/repos/{{ repo_owner }}/{{ repo_name }}/installation"
+        headers:
+          Authorization: "Bearer {{ app_jwt }}"
+          Accept: application/vnd.github+json
+          X-GitHub-Api-Version: "2022-11-28"
+        return_content: true
+      register: installation
+      no_log: true
+
+    - name: Request an installation access token (contents:write, this repo only)
+      ansible.builtin.uri:
+        url: "{{ github_api }}/app/installations/{{ installation.json.id }}/access_tokens"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ app_jwt }}"
+          Accept: application/vnd.github+json
+          X-GitHub-Api-Version: "2022-11-28"
+        body_format: json
+        body:
+          repositories: ["{{ repo_name }}"]
+          permissions:
+            contents: write
+        status_code: 201
+        return_content: true
+      register: access_token
+      no_log: true
+
+    # The token is passed to git through an HTTP header (GIT_CONFIG_* env vars),
+    # so it is never written to the remote URL, .git/config, or the process list.
+    - name: Prepare git environment carrying the installation token
+      ansible.builtin.set_fact:
+        git_env:
+          GIT_TERMINAL_PROMPT: "0"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader"
+          GIT_CONFIG_VALUE_0: "Authorization: basic {{ ('x-access-token:' ~ access_token.json.token) | b64encode }}"
+      no_log: true
+
+    # ------------------------------------------------------------------------
+    # Step 3: git clone
+    # ------------------------------------------------------------------------
+    - name: Clone (or update) the repository
+      ansible.builtin.git:
+        repo: "https://github.com/{{ repo_owner }}/{{ repo_name }}.git"
+        dest: "{{ workdir }}"
+        version: "{{ repo_branch }}"
+        force: true
+      environment: "{{ git_env }}"
+      no_log: true
+
+    # ------------------------------------------------------------------------
+    # Step 4: modify a file - increment the patch number of X.Y.Z
+    # ------------------------------------------------------------------------
+    - name: Read current version
+      ansible.builtin.slurp:
+        src: "{{ workdir }}/{{ version_file }}"
+      register: version_raw
+
+    - name: Compute next version
+      ansible.builtin.set_fact:
+        current_version: "{{ (version_raw.content | b64decode) | trim }}"
+        next_version: >-
+          {% set p = (version_raw.content | b64decode | trim).split('.') -%}
+          {{ p[0] }}.{{ p[1] }}.{{ (p[2] | int) + 1 }}
+
+    - name: Validate version format
+      ansible.builtin.assert:
+        that: current_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+        fail_msg: "{{ version_file }} must contain X.Y.Z, found '{{ current_version }}'"
+
+    - name: Write new version
+      ansible.builtin.copy:
+        dest: "{{ workdir }}/{{ version_file }}"
+        content: "{{ next_version }}\n"
+        mode: "0644"
+
+    # ------------------------------------------------------------------------
+    # Step 5: commit and push to main, authenticating as the App again
+    # ------------------------------------------------------------------------
+    - name: Commit the change
+      ansible.builtin.command:
+        argv:
+          - git
+          - -c
+          - "user.name={{ commit_author_name }}"
+          - -c
+          - "user.email={{ commit_author_email }}"
+          - commit
+          - -am
+          - "chore: bump version {{ current_version }} -> {{ next_version }}"
+        chdir: "{{ workdir }}"
+      changed_when: true
+
+    - name: Push to the remote branch
+      ansible.builtin.command:
+        argv: [git, push, origin, "HEAD:{{ repo_branch }}"]
+        chdir: "{{ workdir }}"
+      environment: "{{ git_env }}"
+      changed_when: true
+      no_log: true
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "Pushed {{ current_version }} -> {{ next_version }} to {{ repo_owner }}/{{ repo_name }}@{{ repo_branch }}"
