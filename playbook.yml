@@ -30,7 +30,10 @@
     _b64url_header: >-
       {{ {'alg': 'RS256', 'typ': 'JWT'} | to_json(separators=(',', ':'))
          | b64encode | replace('+', '-') | replace('/', '_') | replace('=', '') }}
-    _now: "{{ now(utc=true).timestamp() | int }}"
+    # now() is naive local time and .timestamp() interprets naive values as local,
+    # so this is a correct epoch. (now(utc=true).timestamp() is wrong on any
+    # non-UTC host: the JWT ends up expired/future-dated and GitHub returns 401.)
+    _now: "{{ now().timestamp() | int }}"
 
   tasks:
     # ------------------------------------------------------------------------
